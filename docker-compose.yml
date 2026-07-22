@@ -1,0 +1,149 @@
+version: "3.8"
+
+networks:
+  poc-net:
+    driver: bridge
+
+services:
+  # ---------- infra ----------
+  postgres:
+    image: postgres:13
+    container_name: postgres
+    environment:
+      POSTGRES_PASSWORD: temporal
+      POSTGRES_USER: temporal
+    ports:
+      - "5432:5432"
+    networks:
+      - poc-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U temporal"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  temporal:
+    image: temporalio/auto-setup:1.24.2
+    container_name: temporal
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB: postgres12_pgx
+      DB_PORT: 5432
+      POSTGRES_USER: temporal
+      POSTGRES_PWD: temporal
+      POSTGRES_SEEDS: postgres
+      DYNAMIC_CONFIG_FILE_PATH: config/dynamicconfig/development-sql.yaml
+    ports:
+      - "7233:7233"
+    networks:
+      - poc-net
+
+  temporal-ui:
+    image: temporalio/ui:2.31.2
+    container_name: temporal-ui
+    depends_on:
+      - temporal
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+      TEMPORAL_CORS_ORIGINS: http://localhost:3000
+    ports:
+      - "8233:8080"
+    networks:
+      - poc-net
+
+  redis:
+    image: redis:7-alpine
+    container_name: redis-2
+    ports:
+      - "6380:6380"
+    networks:
+      - poc-net
+
+  # ---------- fraud-service ----------
+  fraud-service:
+    build: ./fraud-service
+    container_name: fraud-service
+    networks:
+      - poc-net
+    expose:
+      - "8081"
+
+  fraud-service-dapr:
+    image: daprio/daprd:1.13.0
+    container_name: fraud-service-dapr
+    command:
+      [
+        "./daprd",
+        "-app-id", "fraud-service",
+        "-app-port", "8081",
+        "-dapr-http-port", "3500",
+        "-resources-path", "/components"
+      ]
+    volumes:
+      - ./dapr/components:/components
+    network_mode: "service:fraud-service"
+    depends_on:
+      - fraud-service
+
+  # ---------- notification-service ----------
+  notification-service:
+    build: ./notification-service
+    container_name: notification-service
+    networks:
+      - poc-net
+    expose:
+      - "8082"
+    depends_on:
+      - redis
+
+  notification-service-dapr:
+    image: daprio/daprd:1.13.0
+    container_name: notification-service-dapr
+    command:
+      [
+        "./daprd",
+        "-app-id", "notification-service",
+        "-app-port", "8082",
+        "-dapr-http-port", "3500",
+        "-resources-path", "/components"
+      ]
+    volumes:
+      - ./dapr/components:/components
+    network_mode: "service:notification-service"
+    depends_on:
+      - notification-service
+
+  # ---------- payment-service ----------
+  payment-service:
+    build: ./payment-service
+    container_name: payment-service
+    environment:
+      TEMPORAL_SERVICE_ADDRESS: temporal:7233
+    networks:
+      - poc-net
+    ports:
+      - "8080:8080"
+    depends_on:
+      - temporal
+      - redis
+      - fraud-service-dapr
+      - notification-service-dapr
+
+  payment-service-dapr:
+    image: daprio/daprd:1.13.0
+    container_name: payment-service-dapr
+    command:
+      [
+        "./daprd",
+        "-app-id", "payment-service",
+        "-app-port", "8080",
+        "-dapr-http-port", "3500",
+        "-resources-path", "/components"
+      ]
+    volumes:
+      - ./dapr/components:/components
+    network_mode: "service:payment-service"
+    depends_on:
+      - payment-service
