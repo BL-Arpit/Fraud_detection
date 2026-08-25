@@ -9,10 +9,11 @@ import java.util.HashMap;
 import java.util.Map;
 
 /**
- * Deliberately the simplest of the three services. Fixed scoring rule per
- * the assignment: amount > 10,000 -> 0.95 (high risk), otherwise 0.15.
- * Reached purely through Dapr Service Invocation -- this class has no idea
- * Temporal exists.
+ * LEGACY / not on the live path. This is the original synchronous
+ * Dapr-Service-Invocation endpoint from the base assignment. The workflow
+ * no longer calls this -- it now goes through FraudCheckSubscriber's async
+ * Dapr Pub/Sub + Temporal Signal path instead. Left in place since it's
+ * harmless and useful for testing the scoring rule directly with curl.
  */
 @RestController
 @RequestMapping("/fraud")

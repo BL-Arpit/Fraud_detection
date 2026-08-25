@@ -5,7 +5,6 @@ import com.bridgelab.payment.model.PaymentResult;
 import io.temporal.activity.ActivityOptions;
 import io.temporal.activity.LocalActivityOptions;
 import io.temporal.common.RetryOptions;
-import io.temporal.failure.ActivityFailure;
 import io.temporal.workflow.Workflow;
 
 import java.time.Duration;
@@ -21,13 +20,14 @@ public class PaymentProcessingWorkflowImpl implements PaymentProcessingWorkflow 
                     .build()
     );
 
-    // Remote activity: calls Fraud Service through Dapr Service Invocation.
-    // Fixed scoring rule responds almost instantly, so 5s is generous;
-    // 3 attempts with exponential backoff covers transient Fraud Service blips.
-    private final PaymentActivities fraudCheckActivity = Workflow.newActivityStub(
+    // Remote activity: publishes the fraud-check request via Dapr Pub/Sub.
+    // This call itself is just "did the publish succeed" -- short timeout,
+    // a couple of retries covers a transient Redis blip. The actual risk
+    // score comes back later via receiveFraudResult(), not from this call.
+    private final PaymentActivities requestFraudCheckActivity = Workflow.newActivityStub(
             PaymentActivities.class,
             ActivityOptions.newBuilder()
-                    .setStartToCloseTimeout(Duration.ofSeconds(5))
+                    .setStartToCloseTimeout(Duration.ofSeconds(3))
                     .setRetryOptions(RetryOptions.newBuilder()
                             .setInitialInterval(Duration.ofSeconds(1))
                             .setBackoffCoefficient(2)
@@ -50,29 +50,51 @@ public class PaymentProcessingWorkflowImpl implements PaymentProcessingWorkflow 
     );
 
     private static final double HIGH_RISK_THRESHOLD = 0.8;
+    // How long the workflow will wait for Fraud Service to signal back
+    // before treating the fraud check as failed.
+    private static final Duration FRAUD_RESULT_WAIT_TIMEOUT = Duration.ofSeconds(10);
+
+    // Set by receiveFraudResult() when Fraud Service signals back. Workflow
+    // state, so it must only be mutated from workflow/signal code, never
+    // from an activity.
+    private Double fraudRiskScore = null;
+
+    @Override
+    public void receiveFraudResult(double riskScore) {
+        this.fraudRiskScore = riskScore;
+    }
 
     @Override
     public PaymentResult process(PaymentRequest request) {
         localActivities.validateRequest(request);
 
-        double riskScore;
-        try {
-            riskScore = fraudCheckActivity.checkFraud(request);
-        } catch (ActivityFailure e) {
-            // Fraud check retries exhausted: fail safe (deny-by-default) rather
-            // than silently approving, and still publish so Notification
-            // Service records the outcome -- Scenario 3's audit guarantee
-            // must hold even during an infra failure.
-            publishActivity.publishEvent(request, "BLOCKED", -1, "FRAUD_SERVICE_UNAVAILABLE");
+        String workflowId = Workflow.getInfo().getWorkflowId();
+        requestFraudCheckActivity.requestFraudCheck(request, workflowId);
+
+        // Blocks the workflow (not a thread -- Temporal parks this durably)
+        // until either receiveFraudResult() sets fraudRiskScore, or the
+        // timeout elapses. This is the async request/reply correlation
+        // pattern from the client's Temporal Flow deck: one service starts
+        // the workflow, a different service (Fraud Service) delivers the
+        // result later via Signal instead of a blocking synchronous call.
+        boolean signaled = Workflow.await(FRAUD_RESULT_WAIT_TIMEOUT, () -> fraudRiskScore != null);
+
+        if (!signaled) {
+            // Fraud Service never signaled back in time: fail safe
+            // (deny-by-default) and still publish, so the audit trail
+            // captures the timeout as a legitimate outcome rather than
+            // losing it silently.
+            publishActivity.publishEvent(request, "BLOCKED", -1, "FRAUD_SERVICE_TIMEOUT");
             return new PaymentResult(
                     request.getTransactionId(),
                     "BLOCKED",
                     -1,
-                    "FRAUD_SERVICE_UNAVAILABLE",
+                    "FRAUD_SERVICE_TIMEOUT",
                     nowAsIsoString()
             );
         }
 
+        double riskScore = fraudRiskScore;
         boolean highRisk = riskScore > HIGH_RISK_THRESHOLD;
         String status = highRisk ? "BLOCKED" : "APPROVED";
         String reason = highRisk ? "HIGH_RISK" : null;

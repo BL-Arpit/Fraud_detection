@@ -13,7 +13,7 @@ send() {
   curl -s -X POST "$BASE_URL" \
     -H "Content-Type: application/json" \
     -d "{\"transaction_id\":\"$id\",\"amount\":$amount,\"currency\":\"USD\",\"from_account\":\"acc-123\",\"to_account\":\"acc-456\"}" \
-    | jq .
+
 }
 
 send "txn-001" 5000.00    # safe
